@@ -1716,6 +1716,8 @@ window.createCloudNet = function (opts) {
     var defer = opts.queueMicrotask || function (fn) { Promise.resolve().then(fn); };
     var CONNECT_TIMEOUT_MS = opts.connectTimeoutMs || 12000;
     var KEEPALIVE_MS = opts.keepaliveMs || 25000;
+    /* How long a liveness ping may go unanswered before the socket is treated as dead. */
+    var PROBE_MS = opts.probeMs || 4000;
     var storage = opts.storage;
     /* Per-tab copy of the seat token: survives a refresh in private tabs and in browsers
        that don't keep localStorage. (Off when a test supplies its own storage.) */
@@ -1748,6 +1750,9 @@ window.createCloudNet = function (opts) {
     var retry = 0;
     var retryTimer = null;
     var keepaliveTimer = null;
+    var lastHeard = 0;       /* nowFn() when the current socket last delivered anything (incl. "pong") */
+    var probeTimer = null;
+    var pingSentAt = 0;      /* last keepalive ping on the current socket */
     var cid = 0;
     var pending = {};        /* key -> { val, cid } optimistic writes not yet acknowledged */
     var pendingRole = null;  /* { val, cid } */
@@ -1935,13 +1940,48 @@ window.createCloudNet = function (opts) {
         clearT(keepaliveTimer);
         keepaliveTimer = setT(function tick() {
             if (ws && ws.readyState === 1) {
+                /* The last ping got no answer at all: the network path died without a close.
+                   (Judged per ping, so throttled background-tab timers can't trigger it.) */
+                if (pingSentAt && lastHeard < pingSentAt && nowFn() - pingSentAt > PROBE_MS) {
+                    forceReconnect(ws);
+                    return;
+                }
+                pingSentAt = nowFn();
                 try { ws.send("ping"); } catch (ePing) { /* ignore */ }
             }
             keepaliveTimer = setT(tick, KEEPALIVE_MS);
         }, KEEPALIVE_MS);
     }
 
+    /*
+     * Phones: after a screen lock or a Wi-Fi → cellular switch the browser can still report the
+     * old socket as OPEN although nothing gets through (it only fires onclose minutes later).
+     * probe() pings and, if nothing at all comes back within PROBE_MS, drops that socket and
+     * reconnects with the saved seat token right away.
+     */
+    function probe() {
+        var sock = ws;
+        if (!sock || sock.readyState !== 1 || probeTimer) { return; }
+        var sentAt = nowFn();
+        try { sock.send("ping"); } catch (eProbe) { forceReconnect(sock); return; }
+        probeTimer = setT(function () {
+            probeTimer = null;
+            if (sock === ws && lastHeard < sentAt) { forceReconnect(sock); }
+        }, PROBE_MS);
+    }
+
+    function forceReconnect(sock) {
+        if (!sock || sock !== ws) { return; }
+        try { sock.close(); } catch (eForce) { /* ignore */ }
+        onClosed(sock); /* ws = null, connected = false, pending calls fail, "Reconnecting…" */
+        if (wanted) {
+            retry = 0;
+            open();
+        }
+    }
+
     function onMessage(sock, data) {
+        if (sock === ws) { lastHeard = nowFn(); }
         if (sock !== ws || data === "pong") { return; }
         var m;
         try { m = JSON.parse(data); } catch (eParse) { return; }
@@ -2052,6 +2092,7 @@ window.createCloudNet = function (opts) {
                 if (requests[myCid]) {
                     delete requests[myCid];
                     resolve({ ok: false, reason: "timeout" });
+                    probe(); /* no answer: make sure the socket is still alive */
                 }
             }, REQUEST_TIMEOUT_MS);
             requests[myCid] = r;
@@ -2067,6 +2108,8 @@ window.createCloudNet = function (opts) {
         if (sock !== ws) { return; }
         ws = null;
         clearT(keepaliveTimer);
+        clearT(probeTimer);
+        probeTimer = null;
         var wasConnected = net.connected;
         net.connected = false;
         failAllRequests("offline");
@@ -2098,6 +2141,8 @@ window.createCloudNet = function (opts) {
         ws = sock;
         sock.onopen = function () {
             if (sock !== ws) { return; }
+            lastHeard = nowFn();
+            pingSentAt = 0;
             var hello = { t: "hello", token: storedToken() };
             if (takeoverNext) {
                 hello.takeover = true;
@@ -2321,9 +2366,12 @@ window.createCloudNet = function (opts) {
 
     /** Reconnect right away (e.g. phone unlocked) instead of waiting for the backoff timer. */
     net.wake = function () {
-        if (wanted && !ws) {
+        if (!wanted) { return; }
+        if (!ws) {
             retry = 0;
             open();
+        } else {
+            probe(); /* "connected" after a lock may be a dead socket: check it */
         }
     };
 
@@ -4677,6 +4725,7 @@ window.SimApp = {
 
     GAME_OVER_SECONDS: 8,
     PASSAGE_COMMIT_TIMEOUT_MS: 2000,
+    NAV_RECONNECT_WAIT_MS: 10000,
     RECOVER_DEBOUNCE_MS: 1000,
     TAKEOVER_WINDOW_MS: 90000,
     RECONNECT_GRACE_MS: 600000,
@@ -6296,6 +6345,24 @@ window.SimApp = {
             State.variables.evalComplete = false;
         }
         var res = await Net.navigate(passageName, expectSeq, this.timerModeFor(passageName), patch);
+        if (!res.ok && (res.reason === "offline" || res.reason === "timeout")) {
+            /*
+             * Tapped while the phone was still reconnecting (e.g. right after unlocking it).
+             * Wait for the connection and send the same move once more: navigate is
+             * compare-and-set, so if the partner moved the room meanwhile this gets stale_seq.
+             */
+            this.showSyncBanner("Reconnecting…", "info", { sticky: true });
+            var waitUntil = Date.now() + this.NAV_RECONNECT_WAIT_MS;
+            while (!Net.connected && Date.now() < waitUntil) {
+                await new Promise(function (r) { setTimeout(r, 150); });
+            }
+            if (Net.connected) {
+                res = await Net.navigate(passageName, expectSeq, this.timerModeFor(passageName), patch);
+                if (res.ok) {
+                    this.showSyncBanner("Back in sync", "ok", { hideAfterMs: 2000 });
+                }
+            }
+        }
         if (res.ok || Net.getState("currentPassage") === passageName) {
             this._lastAppliedPassageSeq = this.getRoomPassageSeq();
             if (options.playLocal !== false && passage() !== passageName) {
