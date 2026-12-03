@@ -211,6 +211,146 @@ test("progress events track joins, moves and presence", () => {
     assert.equal(gone.observerConnected, true);
 });
 
+/* ---------------- instructor live board: room events reach the board ----------------
+ * The instructor page shows each pair's online dots, status, screen, points, energy and time,
+ * which is how the instructor spots groups that need help (partner offline, stuck in the lobby,
+ * low energy, on a game-over screen). These tests wire RoomCore to class-core the way
+ * pair-room.js forward() does, and check the board still updates after the write-budget fix. */
+
+function liveBoard() {
+    let clock = 2_000_000;
+    let n = 0;
+    const session = newSession({ code: "COPD-LIVE", course: "REGN 15P", now: clock });
+    const room = new RoomCore(null, { sessionCode: "COPD-LIVE", pairCode: "KCP2", now: () => clock, makeToken: () => `t${++n}` });
+    room.setTeamName(canJoin(session, "KCP2", clock).teamName);
+    const counts = { progress: 0, result: 0 };
+    /** Same routing as PairRoom.forward(). */
+    const feed = (res) => {
+        for (const ev of res.events || []) {
+            counts[ev.type] += 1;
+            if (ev.type === "result") applyResult(session, ev.result);
+            else applyProgress(session, ev.progress);
+        }
+        return res;
+    };
+    const online = new Set();
+    const patient = { token: null };
+    const observer = { token: null };
+    const send = (conn, msg) => feed(room.handle(conn, msg, new Set(online)));
+    const connect = (conn) => {
+        send(conn, { t: "hello", token: conn.token || undefined });
+        online.add(conn.token);
+    };
+    const drop = (conn) => {
+        online.delete(conn.token);
+        feed(room.presenceChanged(new Set(online)));
+    };
+    const nav = (passage, timer = "run") =>
+        send(patient, { t: "navigate", passage, expectSeq: room.state.game.passageSeq, timer });
+    const row = () => board(session).pairs.find((p) => p.pair === "KCP2");
+    return { session, room, patient, observer, connect, drop, send, nav, row, counts, tick: (ms) => (clock += ms) };
+}
+
+test("board: a pair with only one student joined shows as waiting with the partner offline", () => {
+    const L = liveBoard();
+    L.connect(L.patient);
+    L.send(L.patient, { t: "claimRole", role: "patient" });
+    assert.equal(L.row().status, "waiting");
+    assert.equal(L.row().passage, "Role_Selection");
+    assert.equal(L.row().patientConnected, true);
+    assert.equal(L.row().observerConnected, false);
+});
+
+test("board: screen, status, points, energy and time follow the pair as it plays", () => {
+    const L = liveBoard();
+    L.connect(L.patient);
+    L.connect(L.observer);
+    L.send(L.patient, { t: "claimRole", role: "patient" });
+    L.send(L.observer, { t: "claimRole", role: "observer" });
+    assert.equal(L.row().observerConnected, true);
+    L.nav("Simulation_Hub");
+    L.tick(60_000);
+    L.send(L.patient, { t: "set", patch: { Points: 12, Energy: 3 } });
+    L.nav("Grocery_Store_1");
+    const r = L.row();
+    assert.equal(r.status, "playing");
+    assert.equal(r.passage, "Grocery_Store_1");
+    assert.equal(r.points, 12);
+    assert.equal(r.energy, 3, "low energy is visible to the instructor");
+    assert.equal(r.elapsedMs, 60_000);
+});
+
+test("board: a game-over screen is shown so the instructor can check in", () => {
+    const L = liveBoard();
+    L.connect(L.patient);
+    L.connect(L.observer);
+    L.send(L.patient, { t: "claimRole", role: "patient" });
+    L.send(L.observer, { t: "claimRole", role: "observer" });
+    L.nav("Simulation_Hub");
+    L.send(L.patient, { t: "set", patch: { Energy: 0 } });
+    L.nav("Game_Over_Energy", "pause");
+    assert.equal(L.row().passage, "Game_Over_Energy");
+    assert.equal(L.row().energy, 0);
+    assert.equal(L.row().status, "playing");
+});
+
+test("board: a partner dropping out shows offline, and back online when they rejoin", () => {
+    const L = liveBoard();
+    L.connect(L.patient);
+    L.connect(L.observer);
+    L.send(L.patient, { t: "claimRole", role: "patient" });
+    L.send(L.observer, { t: "claimRole", role: "observer" });
+    L.nav("Breakfast");
+    L.drop(L.observer);
+    assert.equal(L.row().observerConnected, false, "instructor sees the observer is offline");
+    assert.equal(L.row().patientConnected, true);
+    L.connect(L.observer); // same token: rejoins the same seat
+    assert.equal(L.row().observerConnected, true);
+    L.drop(L.patient);
+    L.drop(L.observer);
+    assert.equal(L.row().patientConnected, false);
+    assert.equal(L.row().observerConnected, false);
+});
+
+test("board: finishing shows the pair as finished and puts it on the leaderboard", () => {
+    const L = liveBoard();
+    L.connect(L.patient);
+    L.connect(L.observer);
+    L.send(L.patient, { t: "claimRole", role: "patient" });
+    L.send(L.observer, { t: "claimRole", role: "observer" });
+    L.nav("Simulation_Hub");
+    L.send(L.patient, { t: "set", patch: { Points: 25, Energy: 4, Inhaler: 1 } });
+    L.nav("Final_Report", "stop");
+    const b = board(L.session);
+    assert.equal(L.row().status, "finished");
+    assert.equal(b.finishedPairs, 1);
+    assert.equal(b.best[0].pair, "KCP2");
+    assert.equal(b.best[0].points, 25);
+});
+
+test("board: repeated no-op messages don't touch the board, and the next real move still updates it", () => {
+    const L = liveBoard();
+    L.connect(L.patient);
+    L.connect(L.observer);
+    L.send(L.patient, { t: "claimRole", role: "patient" });
+    L.send(L.observer, { t: "claimRole", role: "observer" });
+    L.send(L.patient, { t: "set", patch: { lobby_patient: true, lobby_observer: true } });
+    L.nav("Breakfast");
+    const before = { ...L.row() };
+    const progressBefore = L.counts.progress;
+    L.tick(5_000);
+    for (let i = 0; i < 500; i++) {
+        // what the old 100 ms loop sent, plus a role re-claim
+        L.send(L.patient, { t: "set", patch: { lobby_patient: true, lobby_observer: true } });
+        L.send(L.observer, { t: "claimRole", role: "observer" });
+    }
+    assert.equal(L.counts.progress, progressBefore, "no-op messages send no board updates");
+    assert.deepEqual(L.row(), before);
+    L.nav("Showering");
+    assert.equal(L.row().passage, "Showering");
+    assert.ok(L.row().updatedAt > before.updatedAt);
+});
+
 /* ---------------- PIN ---------------- */
 
 test("PIN check: exact match only, and refuses when no PIN is configured", () => {

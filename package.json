@@ -8,7 +8,8 @@
     "test:resync": "node --test tests/resync.test.mjs",
     "test:cloudnet": "node --test tests/cloudnet.test.mjs",
     "test:gameplay": "node --test tests/gameplay-cf.test.mjs",
-    "test": "npm run test:flow && npm run test:resync && npm run test:cloudnet && npm run test:gameplay && npm --prefix cloud test",
+    "test:chatter": "node --test tests/sync-chatter.test.mjs",
+    "test": "npm run test:flow && npm run test:resync && npm run test:cloudnet && npm run test:gameplay && npm run test:chatter && npm --prefix cloud test",
     "build": "powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1"
   }
 }
