@@ -137,6 +137,89 @@ test("set merges game keys and broadcasts; bad patches are rejected", () => {
     }
 });
 
+/* ---------------- write budget: no-op messages must not be saved ----------------
+ * Each save is a billed storage write (free plan: 100k rows/day). A client loop that re-sends
+ * values the room already has must cost nothing: no save, no broadcast, no leaderboard event. */
+
+test("a set that changes nothing is acked to the sender only: no save, no broadcast", () => {
+    const { room } = makeRoom();
+    const a = join(room);
+    join(room, undefined, new Set(["tok1"]));
+    room.handle(a.conn, { t: "set", patch: { lobby_patient: true, Points: 3 } });
+    const seq = room.state.seq;
+    const res = room.handle(a.conn, { t: "set", patch: { lobby_patient: true, Points: 3 }, cid: 9 }, new Set(["tok1", "tok2"]));
+    assert.equal(res.dirty, false);
+    assert.deepEqual(res.events, []);
+    assert.equal(res.out.length, 1);
+    assert.equal(res.out[0].to, "self");
+    assert.equal(res.out[0].msg.t, "state");
+    assert.equal(res.out[0].msg.ack, 9, "the client still gets its ack, so it stops re-sending");
+    assert.equal(room.state.seq, seq, "seq doesn't move when nothing changed");
+});
+
+test("a set with at least one changed key is still saved and broadcast", () => {
+    const { room } = makeRoom();
+    const a = join(room);
+    room.handle(a.conn, { t: "set", patch: { lobby_patient: true, Points: 3 } });
+    const res = room.handle(a.conn, { t: "set", patch: { lobby_patient: true, Points: 4 } });
+    assert.equal(res.dirty, true);
+    assert.equal(res.out[0].to, "all");
+    assert.equal(room.state.game.Points, 4);
+    // Type matters: "4" is not 4, false is not null
+    assert.equal(room.handle(a.conn, { t: "set", patch: { Points: "4" } }).dirty, true);
+    room.handle(a.conn, { t: "set", patch: { flag: false } });
+    assert.equal(room.handle(a.conn, { t: "set", patch: { flag: null } }).dirty, true);
+});
+
+test("re-claiming the role you already hold is a no-op; a real change is not", () => {
+    const { room } = makeRoom();
+    const a = join(room);
+    room.handle(a.conn, { t: "claimRole", role: "patient", name: "Robin" });
+    const same = room.handle(a.conn, { t: "claimRole", role: "patient", cid: 3 });
+    assert.equal(same.dirty, false);
+    assert.equal(same.out[0].to, "self");
+    assert.equal(same.out[0].msg.ack, 3);
+    assert.equal(room.handle(a.conn, { t: "claimRole", role: "patient", name: "Robin" }).dirty, false);
+    assert.equal(room.handle(a.conn, { t: "claimRole", role: "patient", name: "Rob" }).dirty, true);
+    assert.equal(room.handle(a.conn, { t: "claimRole", role: "observer" }).dirty, true);
+    assert.equal(room.handle(a.conn, { t: "claimRole", role: null }).dirty, true);
+    assert.equal(room.handle(a.conn, { t: "claimRole", role: null }).dirty, false);
+});
+
+test("write budget: 1,000 repeats of every no-op message cause zero saves", () => {
+    const { room } = makeRoom();
+    const a = join(room);
+    const b = join(room, undefined, new Set(["tok1"]));
+    const both = new Set(["tok1", "tok2"]);
+    room.handle(a.conn, { t: "claimRole", role: "patient" }, both);
+    room.handle(b.conn, { t: "claimRole", role: "observer" }, both);
+    room.handle(a.conn, { t: "set", patch: { lobby_patient: true, lobby_observer: true, Energy: 10 } }, both);
+    room.handle(a.conn, { t: "navigate", passage: "Breakfast", expectSeq: 0 }, both);
+    const noOps = [
+        [a, { t: "set", patch: { lobby_patient: true, lobby_observer: true } }],
+        [b, { t: "set", patch: { Energy: 10 } }],
+        [a, { t: "claimRole", role: "patient" }],
+        [b, { t: "claimRole", role: "observer" }],
+        [a, { t: "navigate", passage: "Breakfast", expectSeq: 0 }], // stale: room already moved
+        [b, { t: "ping", id: 1 }],
+        [b, { t: "sync" }],
+    ];
+    let saves = 0;
+    let broadcasts = 0;
+    let events = 0;
+    for (let i = 0; i < 1000; i++) {
+        for (const [who, msg] of noOps) {
+            const res = room.handle(who.conn, { ...msg, cid: i }, both);
+            if (res.dirty) saves += 1;
+            broadcasts += res.out.filter((o) => o.to !== "self").length;
+            events += res.events.length;
+        }
+    }
+    assert.equal(saves, 0);
+    assert.equal(broadcasts, 0);
+    assert.equal(events, 0);
+});
+
 test("inc is atomic, so two devices adding at once both count", () => {
     const { room } = makeRoom();
     const a = join(room);

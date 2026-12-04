@@ -6246,10 +6246,12 @@ window.SimApp = {
                 hasObserver = true;
             }
         });
-        if (hasPatient) {
+        /* Runs every 100 ms: only send a flag that isn't set yet. Re-sending it every tick made
+           each pair save ~10 times a second and used up Cloudflare's daily write limit. */
+        if (hasPatient && this.getVal("lobby_patient") !== true) {
             this.setVal("lobby_patient", true, true);
         }
-        if (hasObserver) {
+        if (hasObserver && this.getVal("lobby_observer") !== true) {
             this.setVal("lobby_observer", true, true);
         }
     },
@@ -6401,17 +6403,23 @@ window.SimApp = {
         }
         var self = this;
         this._syncTimer = setInterval(function () {
-            if (!self.isPlayroomLoaded) {
-                return;
-            }
-            self.syncFromPlayroom();
-            self.refreshGameOverSequence();
-            self.syncLobbyRolesFromPlayers();
-            self.broadcastLobbyAdvance();
-            self.tetherToPassage();
-            self.refreshPartnerPresenceBanner();
-            self.updateHud();
+            self.syncTick();
         }, 100);
+    },
+
+    /** One pass of the 100 ms loop. Must not send anything to the server unless a value
+        actually changes (tests/sync-chatter.test.mjs checks this). */
+    syncTick: function () {
+        if (!this.isPlayroomLoaded) {
+            return;
+        }
+        this.syncFromPlayroom();
+        this.refreshGameOverSequence();
+        this.syncLobbyRolesFromPlayers();
+        this.broadcastLobbyAdvance();
+        this.tetherToPassage();
+        this.refreshPartnerPresenceBanner();
+        this.updateHud();
     },
 
     /** Track peers — registered once when Playroom loads (not per connect) */

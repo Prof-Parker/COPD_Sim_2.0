@@ -13,6 +13,12 @@
  *     out             — [{ to: "self" | "all" | "others", msg }]; send with routeMessages()
  *     dirty           — true when room.state changed and must be saved
  *
+ * A message that would change nothing (a set to the values already stored, re-claiming the
+ * role you hold) is answered with an ack to the sender only: no save, no broadcast, no
+ * leaderboard event. Every save is a billed storage write, so a client stuck in a loop
+ * re-sending the same values must cost nothing (Dec 2026: a 100 ms loop exhausted the
+ * free plan's daily rows-written limit in one class).
+ *
  * Messages that change state may carry a client id `cid`. The sender's copy of the
  * resulting broadcast (or reject) includes `ack: cid`, so the client knows its own
  * writes up to that point have been applied (or refused).
@@ -426,6 +432,10 @@ export class RoomCore {
             return this._reject(conn, "role_taken", connectedTokens, msg);
         }
         const prev = s.players[token].role;
+        const sameName = msg.name === undefined || cleanName(msg.name) === s.players[token].name;
+        if (prev === role && (!role || s.roles[role] === token) && sameName) {
+            return this._ackOnly(conn, connectedTokens, msg);
+        }
         if (prev && s.roles[prev] === token) s.roles[prev] = null;
         s.players[token].role = role;
         if (role) s.roles[role] = token;
@@ -445,7 +455,11 @@ export class RoomCore {
         if (!validPatch(msg.patch)) {
             return this._reject(conn, "bad_patch", connectedTokens, msg);
         }
-        Object.assign(this.state.game, msg.patch);
+        const game = this.state.game;
+        if (Object.keys(msg.patch).every((k) => Object.is(game[k], msg.patch[k]))) {
+            return this._ackOnly(conn, connectedTokens, msg);
+        }
+        Object.assign(game, msg.patch);
         this.state.seq += 1;
         return this._broadcastState(connectedTokens, conn, msg);
     }
@@ -620,6 +634,18 @@ export class RoomCore {
             out.ack = msg.cid;
         }
         return { out: [{ to: "all", msg: out }], dirty: true };
+    }
+
+    /** Nothing changed: acknowledge the sender's cid without saving or broadcasting. */
+    _ackOnly(conn, connectedTokens, msg) {
+        const tokens = new Set(connectedTokens);
+        if (conn && conn.token) tokens.add(conn.token);
+        const out = this._stateMsg(tokens);
+        if (msg && msg.cid !== undefined && conn && conn.token) {
+            out.ackToken = conn.token;
+            out.ack = msg.cid;
+        }
+        return { out: [{ to: "self", msg: out }], dirty: false };
     }
 
     _reject(conn, reason, connectedTokens, msg) {
